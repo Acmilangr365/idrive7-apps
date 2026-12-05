@@ -41,7 +41,7 @@ class MainActivity : Activity() {
         val title = TextView(this).apply { text = "M Cluster Link"; textSize = 24f }
         val cid = field("clientId", "Spotify Client ID", false)
         val code = field("code", "4 digits", true)
-        val help = TextView(this).apply { textSize = 14f; setPadding(0, pad, 0, 0); text = "Turn this phone's hotspot on and join the iDrive to it once (it reconnects by itself). The car finds this app on its own." }
+        val help = TextView(this).apply { textSize = 14f; setPadding(0, pad, 0, 0); text = "Turn this phone's hotspot on and join the iDrive to it once (it reconnects by itself). The car finds this app on its own. Allow the location: the iDrive shows the weather where you are." }
         status = TextView(this).apply { textSize = 15f; setPadding(0, pad, 0, 0) }
         val start = Button(this).apply { text = "Start" }
         val stop = Button(this).apply { text = "Stop" }
@@ -50,9 +50,13 @@ class MainActivity : Activity() {
                 .putString("clientId", cid.text.toString().trim())
                 .putString("code", code.text.toString().trim())
                 .apply()
-            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+            // the notification, and where the phone is (the weather on the iDrive)
+            val want = mutableListOf<String>()
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) want.add(Manifest.permission.POST_NOTIFICATIONS)
+            if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                want.add(Manifest.permission.ACCESS_COARSE_LOCATION); want.add(Manifest.permission.ACCESS_FINE_LOCATION)
             }
+            if (want.isNotEmpty()) requestPermissions(want.toTypedArray(), 1)
             // Spotify's permission first; the link starts once it is given (or at once when it was given before)
             authorise(cid.text.toString().trim()) { startForegroundService(Intent(this, LinkService::class.java)) }
         }

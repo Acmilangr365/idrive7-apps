@@ -5,8 +5,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationManager
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
@@ -26,7 +31,10 @@ import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.URLDecoder
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -58,8 +66,14 @@ class LinkService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val n = notification("Starting")
-        if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        else startForeground(1, n)
+        // with the location permission given, the service may read where the phone is (the weather) with the screen off
+        val loc = hasLocation()
+        try {
+            if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or (if (loc) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0))
+            else startForeground(1, n)
+        } catch (e: Exception) {
+            if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE) else startForeground(1, n)
+        }
         if (!running) {
             running = true
             Thread { serve() }.start()
@@ -162,6 +176,8 @@ class LinkService : Service() {
                     "/ping" -> json(out, JSONObject().put("ok", true).put("spotify", spotifyOk()).put("error", spotifyError ?: ""))
                     "/browse" -> json(out, browse(q["key"] ?: "root", (q["offset"] ?: "0").toIntOrNull() ?: 0, q["item"] ?: ""))
                     "/play" -> json(out, play(q["item"] ?: "", q["ctx"] ?: "", (q["index"] ?: "").toIntOrNull() ?: -1))
+                    "/weather" -> json(out, weather())
+                    "/lyrics" -> json(out, lyrics(q["track"] ?: "", q["artist"] ?: "", q["album"] ?: "", (q["dur"] ?: "").toIntOrNull() ?: 0))
                     "/next" -> json(out, skip(true))
                     "/prev" -> json(out, skip(false))
                     "/img" -> {
@@ -248,6 +264,137 @@ class LinkService : Service() {
     }
 
     /** A row's picture: Spotify's thumbnail, made 96 px, as JPEG. */
+    private fun hasLocation() = checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+        checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    /** Where the phone is: the newest fix any provider kept (no waiting for a new one). */
+    private fun lastLocation(): Location? {
+        if (!hasLocation()) return null
+        val lm = getSystemService(LocationManager::class.java) ?: return null
+        var best: Location? = null
+        for (p in listOf(LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER, LocationManager.PASSIVE_PROVIDER)) {
+            try {
+                @Suppress("MissingPermission")
+                val l = lm.getLastKnownLocation(p)
+                if (l != null && (best == null || l.time > best.time)) best = l
+            } catch (e: Exception) { }
+        }
+        return best
+    }
+
+    @Volatile private var wxCache: JSONObject? = null
+    private val lyrCache = object : LinkedHashMap<String, JSONObject>(16, 0.75f, true) {
+        override fun removeEldestEntry(e: MutableMap.MutableEntry<String, JSONObject>?) = size > 30
+    }
+
+    private fun lrclib(path: String): String? {
+        val cn = URL("https://lrclib.net/api/" + path).openConnection() as HttpURLConnection
+        cn.connectTimeout = 8000; cn.readTimeout = 8000
+        cn.setRequestProperty("User-Agent", "MClusterLink/1.0 (personal car display)")
+        return try {
+            if (cn.responseCode == 404) null else cn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+        } finally { cn.disconnect() }
+    }
+
+    /**
+     * The song's lyrics from LRCLIB (free, open, no key): the exact match by title, artist, album and length first, else
+     * the best of a search. { synced: [[ms, line], ...] or none, plain: [line, ...], instrumental } or { none: true }.
+     */
+    private fun lyrics(track: String, artist: String, album: String, dur: Int): JSONObject {
+        if (track.isBlank()) return JSONObject().put("none", true)
+        val key = "$artist|$track|$dur"
+        synchronized(lyrCache) { lyrCache[key]?.let { return it } }
+        val enc = { v: String -> java.net.URLEncoder.encode(v, "UTF-8") }
+        return try {
+            var hit: JSONObject? = null
+            val q = "track_name=" + enc(track) + "&artist_name=" + enc(artist) + (if (album.isNotBlank()) "&album_name=" + enc(album) else "") + (if (dur > 0) "&duration=$dur" else "")
+            lrclib("get?$q")?.let { hit = JSONObject(it) }
+            if (hit == null) {
+                val arr = lrclib("search?track_name=" + enc(track) + "&artist_name=" + enc(artist))?.let { JSONArray(it) }
+                if (arr != null) {
+                    var best: JSONObject? = null; var bestD = 1e9
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val d = if (dur > 0) Math.abs(o.optDouble("duration", 0.0) - dur) else 0.0
+                        val score = d - (if (o.optString("syncedLyrics", "").isNotEmpty()) 5 else 0)
+                        if (d <= 8 && score < bestD) { best = o; bestD = score }
+                    }
+                    hit = best
+                }
+            }
+            val h = hit
+            val out = JSONObject()
+            if (h == null) out.put("none", true)
+            else {
+                out.put("instrumental", h.optBoolean("instrumental", false))
+                val syn = h.optString("syncedLyrics", "")
+                if (syn.isNotEmpty() && syn != "null") {
+                    val a = JSONArray()
+                    val re = Regex("""^\[(\d+):(\d+(?:\.\d+)?)\]\s?(.*)$""")
+                    syn.lines().forEach { ln ->
+                        val m = re.find(ln.trim()) ?: return@forEach
+                        val ms = (m.groupValues[1].toInt() * 60000 + m.groupValues[2].toDouble() * 1000).toLong()
+                        a.put(JSONArray().put(ms).put(m.groupValues[3]))
+                    }
+                    out.put("synced", a)
+                }
+                val pl = h.optString("plainLyrics", "")
+                if (pl.isNotEmpty() && pl != "null") out.put("plain", JSONArray(pl.lines()))
+                if (!out.has("synced") && !out.has("plain") && !out.optBoolean("instrumental")) out.put("none", true)
+            }
+            synchronized(lyrCache) { lyrCache[key] = out }
+            out
+        } catch (e: Exception) {
+            JSONObject().put("error", "lyrics: " + (e.message ?: e.javaClass.simpleName))
+        }
+    }
+
+    @Volatile private var wxAt = 0L
+
+    /**
+     * The weather where the phone is: now and 7 days, from Open-Meteo (free, no key), the place's name from the
+     * phone's geocoder in Greek. Kept 20 minutes. { place, current: { t, code, wind, dir }, daily: [ { d, code, max, min, rain } ] }
+     */
+    private fun weather(): JSONObject {
+        val c = wxCache
+        if (c != null && System.currentTimeMillis() - wxAt < 20 * 60000) return c
+        val loc = lastLocation() ?: return JSONObject().put("error", if (hasLocation()) "no location yet" else "no location permission")
+        return try {
+            val u = URL("https://api.open-meteo.com/v1/forecast?latitude=" + "%.3f".format(Locale.US, loc.latitude) +
+                "&longitude=" + "%.3f".format(Locale.US, loc.longitude) +
+                "&current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m" +
+                "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=7")
+            val cn = u.openConnection() as HttpURLConnection
+            cn.connectTimeout = 8000; cn.readTimeout = 8000
+            val body = cn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+            val j = JSONObject(body)
+            val cur = j.getJSONObject("current"); val d = j.getJSONObject("daily")
+            val days = JSONArray()
+            val n = d.getJSONArray("time").length()
+            for (i in 0 until n) {
+                days.put(JSONObject()
+                    .put("d", d.getJSONArray("time").getString(i))
+                    .put("code", d.getJSONArray("weather_code").optInt(i))
+                    .put("max", d.getJSONArray("temperature_2m_max").optDouble(i))
+                    .put("min", d.getJSONArray("temperature_2m_min").optDouble(i))
+                    .put("rain", d.getJSONArray("precipitation_probability_max").optInt(i)))
+            }
+            var place = ""
+            try {
+                @Suppress("DEPRECATION")
+                val a = Geocoder(this, Locale("el")).getFromLocation(loc.latitude, loc.longitude, 1)
+                if (a != null && a.isNotEmpty()) place = a[0].locality ?: a[0].subAdminArea ?: a[0].adminArea ?: ""
+            } catch (e: Exception) { }
+            val out = JSONObject().put("place", place).put("daily", days).put("current", JSONObject()
+                .put("t", cur.optDouble("temperature_2m")).put("code", cur.optInt("weather_code"))
+                .put("wind", cur.optDouble("wind_speed_10m")).put("dir", cur.optDouble("wind_direction_10m")))
+            wxCache = out; wxAt = System.currentTimeMillis()
+            out
+        } catch (e: Exception) {
+            c ?: JSONObject().put("error", "weather: " + (e.message ?: e.javaClass.simpleName))
+        }
+    }
+
     private fun picture(raw: String): ByteArray? {
         val r = remote ?: return null
         if (raw.isEmpty() || !r.isConnected) return null
