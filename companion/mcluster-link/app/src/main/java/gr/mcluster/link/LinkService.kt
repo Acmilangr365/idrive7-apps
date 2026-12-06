@@ -180,6 +180,7 @@ class LinkService : Service() {
                     "/status" -> json(out, phoneStatus())
                     "/calendar" -> json(out, calendar())
                     "/markets" -> json(out, markets())
+                    "/map" -> json(out, map((q["w"] ?: "").toIntOrNull() ?: 768, (q["h"] ?: "").toIntOrNull() ?: 500, (q["spd"] ?: "").toIntOrNull() ?: 0))
                     "/lyrics" -> json(out, lyrics(q["track"] ?: "", q["artist"] ?: "", q["album"] ?: "", (q["dur"] ?: "").toIntOrNull() ?: 0))
                     "/next" -> json(out, skip(true))
                     "/prev" -> json(out, skip(false))
@@ -394,10 +395,9 @@ class LinkService : Service() {
     private fun calendar(): JSONObject {
         if (checkSelfPermission(Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) return JSONObject().put("error", "no calendar permission")
         val now = System.currentTimeMillis()
-val until = now + 7L * 24 * 3600 * 1000
+        val until = now + 7L * 24 * 3600 * 1000
         val uri = android.provider.CalendarContract.Instances.CONTENT_URI.buildUpon().also {
             android.content.ContentUris.appendId(it, now - 12L * 3600 * 1000); android.content.ContentUris.appendId(it, until) }.build()
-        val I = android.provider.CalendarContract.Instances::class.java
         val cols = arrayOf("begin", "end", "allDay", "title", "eventLocation", "displayColor")
         val arr = JSONArray()
         return try {
@@ -441,6 +441,154 @@ val until = now + 7L * 24 * 3600 * 1000
         val out = JSONObject().put("items", list)
         mkCache = out; mkAt = System.currentTimeMillis()
         return out
+    }
+
+    // ---- the map page: MapTiler's static map around the phone (its key typed in the app), turned heading up, the car
+    // a little below the middle. One picture from MapTiler serves while the car stays inside it: a new one only after
+    // ~200 m (in town) or when the zoom changes with the speed.
+    @Volatile private var gpsFix: Location? = null
+    @Volatile private var gpsAsked = 0L
+    @Volatile private var gpsListener: android.location.LocationListener? = null
+    private fun gpsOn() {
+        gpsAsked = System.currentTimeMillis()
+        if (gpsListener != null || !hasLocation()) return
+        main.post {
+            if (gpsListener == null) {
+                val lm = getSystemService(LocationManager::class.java)
+                if (lm != null) {
+                    val l = android.location.LocationListener { loc -> gpsFix = loc }
+                    try {
+                        @Suppress("MissingPermission")
+                        val asked = lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, l, Looper.getMainLooper())
+                        gpsListener = l
+                        // off again a minute after the car stopped asking (the map page closed)
+                        val stop = object : Runnable {
+                            override fun run() {
+                                if (System.currentTimeMillis() - gpsAsked > 60000) {
+                                    try { lm.removeUpdates(l) } catch (e: Exception) { }
+                                    gpsListener = null
+                                    gpsFix = null
+                                } else main.postDelayed(this, 15000)
+                            }
+                        }
+                        main.postDelayed(stop, 15000)
+                    } catch (e: Exception) { }
+                }
+            }
+        }
+    }
+
+    private val mapLock = Any()
+    @Volatile private var mapStyle: String? = null
+    @Volatile private var mapErr: String? = null
+    private var mapRaw: Bitmap? = null
+    private var mapLat = 0.0
+    private var mapLon = 0.0
+    private var mapZ = 0.0
+    private var mapBrg = 0f
+    private var geoAt = 0L
+    private var geoLat = 0.0
+    private var geoLon = 0.0
+    private var geoStreet = ""
+    private var geoArea = ""
+
+    private fun map(w0: Int, h0: Int, spd: Int): JSONObject {
+        synchronized(mapLock) {
+            return try { mapNow(w0, h0, spd) } catch (e: Exception) { JSONObject().put("error", "map: " + (e.message ?: e.javaClass.simpleName)) }
+        }
+    }
+
+    private fun mapNow(w0: Int, h0: Int, spd: Int): JSONObject {
+        gpsOn()
+        val key = (prefs().getString("maptiler", "") ?: "").trim()
+        if (key.isEmpty()) return JSONObject().put("error", "no key")
+        val loc = gpsFix ?: lastLocation() ?: return JSONObject().put("error", if (hasLocation()) "no location yet" else "no location permission")
+        val w = w0.coerceIn(200, 1000)
+        val h = h0.coerceIn(200, 1000)
+        val z = when { spd < 35 -> 16.5; spd < 70 -> 15.5; spd < 100 -> 14.5; else -> 13.5 }
+        if (loc.hasBearing() && loc.speed > 2f) mapBrg = loc.bearing
+        val brg = mapBrg
+        val lat = loc.latitude
+        val lon = loc.longitude
+        val cosl = Math.cos(Math.toRadians(lat))
+        val mpp = 78271.517 * cosl / Math.pow(2.0, z)
+        val ahead = h * 0.12
+        val diag = Math.sqrt((w * w + h * h).toDouble())
+        val margin = 220
+        val side = Math.min(2048, (diag + 2 * margin).toInt())
+        var raw = mapRaw
+        var dx = 0.0
+        var dy = 0.0
+        if (raw != null && mapZ == z) {
+            dx = (lon - mapLon) * 111320.0 * cosl / mpp
+            dy = -(lat - mapLat) * 111320.0 / mpp
+        }
+        if (raw == null || mapZ != z || Math.hypot(dx, dy) > margin - ahead - 10) {
+            val got = fetchMap(key, lon, lat, z, side) ?: return JSONObject().put("error", mapErr ?: "map")
+            raw = got
+            mapRaw = got; mapLat = lat; mapLon = lon; mapZ = z
+            dx = 0.0; dy = 0.0
+        }
+        val bm: Bitmap = raw ?: return JSONObject().put("error", "map")
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val cv = android.graphics.Canvas(out)
+        cv.drawColor(android.graphics.Color.rgb(22, 26, 33))
+        val r = Math.toRadians(brg.toDouble())
+        val tx = dx + Math.sin(r) * ahead
+        val ty = dy - Math.cos(r) * ahead
+        cv.translate(w / 2f, h / 2f)
+        cv.rotate(-brg)
+        cv.translate((-bm.width / 2.0 - tx).toFloat(), (-bm.height / 2.0 - ty).toFloat())
+        cv.drawBitmap(bm, 0f, 0f, android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+        val bo = ByteArrayOutputStream()
+        out.compress(Bitmap.CompressFormat.JPEG, 82, bo)
+        out.recycle()
+        // the street's name, again after ~40 m
+        val moved = FloatArray(1)
+        Location.distanceBetween(geoLat, geoLon, lat, lon, moved)
+        if (System.currentTimeMillis() - geoAt > 8000 && (moved[0] > 40f || geoStreet.isEmpty())) {
+            geoAt = System.currentTimeMillis(); geoLat = lat; geoLon = lon
+            try {
+                @Suppress("DEPRECATION")
+                val a = Geocoder(this, Locale("el")).getFromLocation(lat, lon, 1)
+                if (a != null && a.isNotEmpty()) {
+                    geoStreet = a[0].thoroughfare ?: ""
+                    geoArea = a[0].locality ?: a[0].subAdminArea ?: ""
+                }
+            } catch (e: Exception) { }
+        }
+        return JSONObject()
+            .put("img", android.util.Base64.encodeToString(bo.toByteArray(), android.util.Base64.NO_WRAP))
+            .put("street", geoStreet).put("area", geoArea)
+            .put("brg", brg.toDouble()).put("carY", (h / 2.0 + ahead) / h).put("mpp", mpp).put("z", z)
+            .put("gps", gpsFix != null)
+    }
+
+    /** MapTiler's static map, side x side px, north up; the first dark style that answers is kept. */
+    private fun fetchMap(key: String, lon: Double, lat: Double, z: Double, side: Int): Bitmap? {
+        val styles = mapStyle?.let { listOf(it) } ?: listOf("streets-v2-dark", "streets-v4-dark", "dataviz-dark", "basic-v2-dark", "streets-v2")
+        for (st in styles) {
+            try {
+                val u = String.format(Locale.US, "https://api.maptiler.com/maps/%s/static/%.6f,%.6f,%.2f/%dx%d.png?key=%s",
+                    st, lon, lat, z, side, side, java.net.URLEncoder.encode(key, "UTF-8"))
+                val cn = URL(u).openConnection() as HttpURLConnection
+                cn.connectTimeout = 8000
+                cn.readTimeout = 12000
+                cn.setRequestProperty("User-Agent", "MClusterLink/1.0 (personal car display)")
+                val code = cn.responseCode
+                if (code == 200) {
+                    val bm = cn.inputStream.use { android.graphics.BitmapFactory.decodeStream(it) }
+                    cn.disconnect()
+                    if (bm != null) { mapStyle = st; mapErr = null; return bm }
+                    mapErr = "MapTiler: not a picture"
+                } else {
+                    cn.disconnect()
+                    mapErr = "MapTiler $code"
+                    if (code == 401 || code == 403) { mapErr = "MapTiler key ($code)"; return null }
+                }
+            } catch (e: Exception) { mapErr = "MapTiler: " + (e.message ?: e.javaClass.simpleName) }
+        }
+        return null
     }
 
     private fun weather(): JSONObject {

@@ -41,6 +41,7 @@ class MainActivity : Activity() {
         val title = TextView(this).apply { text = "M Cluster Link"; textSize = 24f }
         val cid = field("clientId", "Spotify Client ID", false)
         val code = field("code", "4 digits", true)
+        val mapKey = field("maptiler", "MapTiler key (cloud.maptiler.com → API keys)", false)
         val help = TextView(this).apply { textSize = 14f; setPadding(0, pad, 0, 0); text = "Turn this phone's hotspot on and join the iDrive to it once (it reconnects by itself). The car finds this app on its own. Allow the location: the iDrive shows the weather where you are." }
         status = TextView(this).apply { textSize = 15f; setPadding(0, pad, 0, 0) }
         val start = Button(this).apply { text = "Start" }
@@ -49,6 +50,7 @@ class MainActivity : Activity() {
             p.edit()
                 .putString("clientId", cid.text.toString().trim())
                 .putString("code", code.text.toString().trim())
+                .putString("maptiler", mapKey.text.toString().trim())
                 .apply()
             // the notification, and where the phone is (the weather on the iDrive)
             val want = mutableListOf<String>()
@@ -68,6 +70,7 @@ class MainActivity : Activity() {
             title,
             label("Spotify Client ID"), cid,
             label("Code shown on the iDrive"), code,
+            label("MapTiler key (the map page)"), mapKey,
             help, start, stop, status,
         ).forEach { col.addView(it) }
         setContentView(ScrollView(this).apply { addView(col) })
