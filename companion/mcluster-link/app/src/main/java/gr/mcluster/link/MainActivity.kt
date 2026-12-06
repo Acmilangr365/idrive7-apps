@@ -56,6 +56,9 @@ class MainActivity : Activity() {
             if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
                 want.add(Manifest.permission.ACCESS_COARSE_LOCATION); want.add(Manifest.permission.ACCESS_FINE_LOCATION)
             }
+            // the calendar (its page on the iDrive) and the phone's network type (5G / 4G by the signal)
+            if (checkSelfPermission(Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) want.add(Manifest.permission.READ_CALENDAR)
+            if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) want.add(Manifest.permission.READ_PHONE_STATE)
             if (want.isNotEmpty()) requestPermissions(want.toTypedArray(), 1)
             // Spotify's permission first; the link starts once it is given (or at once when it was given before)
             authorise(cid.text.toString().trim()) { startForegroundService(Intent(this, LinkService::class.java)) }

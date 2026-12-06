@@ -177,6 +177,9 @@ class LinkService : Service() {
                     "/browse" -> json(out, browse(q["key"] ?: "root", (q["offset"] ?: "0").toIntOrNull() ?: 0, q["item"] ?: ""))
                     "/play" -> json(out, play(q["item"] ?: "", q["ctx"] ?: "", (q["index"] ?: "").toIntOrNull() ?: -1))
                     "/weather" -> json(out, weather())
+                    "/status" -> json(out, phoneStatus())
+                    "/calendar" -> json(out, calendar())
+                    "/markets" -> json(out, markets())
                     "/lyrics" -> json(out, lyrics(q["track"] ?: "", q["artist"] ?: "", q["album"] ?: "", (q["dur"] ?: "").toIntOrNull() ?: 0))
                     "/next" -> json(out, skip(true))
                     "/prev" -> json(out, skip(false))
@@ -355,6 +358,90 @@ class LinkService : Service() {
      * The weather where the phone is: now and 7 days, from Open-Meteo (free, no key), the place's name from the
      * phone's geocoder in Greek. Kept 20 minutes. { place, current: { t, code, wind, dir }, daily: [ { d, code, max, min, rain } ] }
      */
+    /** The phone itself: battery (level, charging, how), the mobile signal (0..4), the network type, the operator. */
+    private fun phoneStatus(): JSONObject {
+        val o = JSONObject()
+        try {
+            val bi = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            if (bi != null) {
+                val lv = bi.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1); val sc = bi.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+                val st = bi.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1); val pl = bi.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0)
+                if (lv >= 0 && sc > 0) o.put("bat", Math.round(lv * 100f / sc))
+                o.put("chg", st == android.os.BatteryManager.BATTERY_STATUS_CHARGING || st == android.os.BatteryManager.BATTERY_STATUS_FULL)
+                o.put("plug", when (pl) { android.os.BatteryManager.BATTERY_PLUGGED_WIRELESS -> "wireless"; android.os.BatteryManager.BATTERY_PLUGGED_USB -> "usb"; android.os.BatteryManager.BATTERY_PLUGGED_AC -> "ac"; else -> "" })
+            }
+        } catch (e: Exception) { }
+        try {
+            val tm = getSystemService(TELEPHONY_SERVICE) as android.telephony.TelephonyManager
+            if (Build.VERSION.SDK_INT >= 28) tm.signalStrength?.let { o.put("bars", it.level) }
+            o.put("op", tm.networkOperatorName ?: "")
+            if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
+                @Suppress("DEPRECATION")
+                val nt = tm.dataNetworkType
+                o.put("net", when (nt) {
+                    android.telephony.TelephonyManager.NETWORK_TYPE_NR -> "5G"
+                    android.telephony.TelephonyManager.NETWORK_TYPE_LTE -> "4G"
+                    android.telephony.TelephonyManager.NETWORK_TYPE_HSPAP, android.telephony.TelephonyManager.NETWORK_TYPE_HSPA,
+                    android.telephony.TelephonyManager.NETWORK_TYPE_HSDPA, android.telephony.TelephonyManager.NETWORK_TYPE_UMTS -> "3G"
+                    android.telephony.TelephonyManager.NETWORK_TYPE_EDGE, android.telephony.TelephonyManager.NETWORK_TYPE_GPRS -> "2G"
+                    else -> "" })
+            }
+        } catch (e: Exception) { }
+        return o
+    }
+
+    /** The calendar's next 7 days (read only): [{ t0, t1, all, title, where, col }] by start. */
+    private fun calendar(): JSONObject {
+        if (checkSelfPermission(Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) return JSONObject().put("error", "no calendar permission")
+        val now = System.currentTimeMillis(), until = now + 7L * 24 * 3600 * 1000
+        val uri = android.provider.CalendarContract.Instances.CONTENT_URI.buildUpon().also {
+            android.content.ContentUris.appendId(it, now - 12L * 3600 * 1000); android.content.ContentUris.appendId(it, until) }.build()
+        val I = android.provider.CalendarContract.Instances::class.java
+        val cols = arrayOf("begin", "end", "allDay", "title", "eventLocation", "displayColor")
+        val arr = JSONArray()
+        return try {
+            contentResolver.query(uri, cols, null, null, "begin ASC")?.use { c ->
+                while (c.moveToNext() && arr.length() < 40) {
+                    val end = c.getLong(1)
+                    if (end < now) continue
+                    arr.put(JSONObject().put("t0", c.getLong(0)).put("t1", end).put("all", c.getInt(2) == 1)
+                        .put("title", c.getString(3) ?: "").put("where", c.getString(4) ?: "").put("col", c.getInt(5)))
+                }
+            }
+            JSONObject().put("events", arr).put("tz", java.util.TimeZone.getDefault().getOffset(now) / 60000)
+        } catch (e: Exception) { JSONObject().put("error", "calendar: " + (e.message ?: "")) }
+    }
+
+    @Volatile private var mkCache: JSONObject? = null
+    @Volatile private var mkAt = 0L
+    /** Prices (Yahoo's public chart data, delayed): Brent, gold, EUR/USD, natural gas; the day's points for Brent. */
+    private fun markets(): JSONObject {
+        mkCache?.let { if (System.currentTimeMillis() - mkAt < 5 * 60000) return it }
+        val list = JSONArray()
+        for ((sym, name) in listOf("BZ=F" to "brent", "GC=F" to "gold", "EURUSD=X" to "eurusd", "NG=F" to "gas")) {
+            try {
+                val cn = URL("https://query1.finance.yahoo.com/v8/finance/chart/" + java.net.URLEncoder.encode(sym, "UTF-8") + "?range=1d&interval=15m").openConnection() as HttpURLConnection
+                cn.connectTimeout = 8000; cn.readTimeout = 8000
+                cn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) MClusterLink")
+                val body = cn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+                val r = JSONObject(body).getJSONObject("chart").getJSONArray("result").getJSONObject(0)
+                val m = r.getJSONObject("meta")
+                val o = JSONObject().put("id", name).put("price", m.optDouble("regularMarketPrice")).put("prev", m.optDouble("chartPreviousClose", m.optDouble("previousClose")))
+                    .put("cur", m.optString("currency", "")).put("t", m.optLong("regularMarketTime") * 1000)
+                if (name == "brent") {
+                    val cl = r.optJSONObject("indicators")?.optJSONArray("quote")?.optJSONObject(0)?.optJSONArray("close")
+                    val pts = JSONArray()
+                    if (cl != null) for (i in 0 until cl.length()) if (!cl.isNull(i)) pts.put(cl.getDouble(i))
+                    o.put("day", pts)
+                }
+                list.put(o)
+            } catch (e: Exception) { list.put(JSONObject().put("id", name).put("error", e.message ?: "")) }
+        }
+        val out = JSONObject().put("items", list)
+        mkCache = out; mkAt = System.currentTimeMillis()
+        return out
+    }
+
     private fun weather(): JSONObject {
         val c = wxCache
         if (c != null && System.currentTimeMillis() - wxAt < 20 * 60000) return c
