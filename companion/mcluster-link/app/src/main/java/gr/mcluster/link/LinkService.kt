@@ -505,7 +505,7 @@ class LinkService : Service() {
         val loc = gpsFix ?: lastLocation() ?: return JSONObject().put("error", if (hasLocation()) "no location yet" else "no location permission")
         val w = w0.coerceIn(200, 1000)
         val h = h0.coerceIn(200, 1000)
-        val z = when { spd < 35 -> 16.5; spd < 70 -> 15.5; spd < 100 -> 14.5; else -> 13.5 }
+        val z = when { spd < 35 -> 16.0; spd < 70 -> 15.0; spd < 100 -> 14.0; else -> 13.0 }
         if (loc.hasBearing() && loc.speed > 2f) mapBrg = loc.bearing
         val brg = mapBrg
         val lat = loc.latitude
@@ -564,29 +564,62 @@ class LinkService : Service() {
             .put("gps", gpsFix != null)
     }
 
-    /** MapTiler's static map, side x side px, north up; the first dark style that answers is kept. */
+    /** The map around (lon, lat), side x side px, north up, put together from MapTiler's raster tiles (512 px, the free
+     * plan has them; its static maps need a paid plan). Tiles kept in memory (as PNG bytes), so a drive over the same
+     * streets or a few hundred metres on asks only for the new edge. The first dark style that answers is kept. */
+    private val tileCache = object : java.util.LinkedHashMap<String, ByteArray>(64, 0.75f, true) {
+        override fun removeEldestEntry(e: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 400
+    }
+    private fun tile(key: String, st: String, z: Int, x: Int, y: Int): Bitmap? {
+        val n = 1 shl z
+        if (y < 0 || y >= n) return null
+        val xx = ((x % n) + n) % n
+        val ck = "$st/$z/$xx/$y"
+        val kept: ByteArray? = synchronized(tileCache) { tileCache[ck] }
+        val bytes: ByteArray = kept ?: run {
+            val cn = URL("https://api.maptiler.com/maps/$st/$z/$xx/$y.png?key=" + java.net.URLEncoder.encode(key, "UTF-8")).openConnection() as HttpURLConnection
+            cn.connectTimeout = 8000
+            cn.readTimeout = 12000
+            cn.setRequestProperty("User-Agent", "MClusterLink/1.0 (personal car display)")
+            val code = cn.responseCode
+            if (code != 200) { cn.disconnect(); throw java.io.IOException("MapTiler $code") }
+            val got = cn.inputStream.use { it.readBytes() }
+            cn.disconnect()
+            synchronized(tileCache) { tileCache[ck] = got }
+            got
+        }
+        return android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    }
+
     private fun fetchMap(key: String, lon: Double, lat: Double, z: Double, side: Int): Bitmap? {
+        val zi = z.toInt()
+        val world = 512.0 * (1 shl zi)
+        val latR = Math.toRadians(lat)
+        val px = (lon + 180.0) / 360.0 * world
+        val py = (1.0 - Math.log(Math.tan(latR) + 1.0 / Math.cos(latR)) / Math.PI) / 2.0 * world
+        val x0 = px - side / 2.0
+        val y0 = py - side / 2.0
         val styles = mapStyle?.let { listOf(it) } ?: listOf("streets-v2-dark", "streets-v4-dark", "dataviz-dark", "basic-v2-dark", "streets-v2")
         for (st in styles) {
             try {
-                val u = String.format(Locale.US, "https://api.maptiler.com/maps/%s/static/%.6f,%.6f,%.2f/%dx%d.png?key=%s",
-                    st, lon, lat, z, side, side, java.net.URLEncoder.encode(key, "UTF-8"))
-                val cn = URL(u).openConnection() as HttpURLConnection
-                cn.connectTimeout = 8000
-                cn.readTimeout = 12000
-                cn.setRequestProperty("User-Agent", "MClusterLink/1.0 (personal car display)")
-                val code = cn.responseCode
-                if (code == 200) {
-                    val bm = cn.inputStream.use { android.graphics.BitmapFactory.decodeStream(it) }
-                    cn.disconnect()
-                    if (bm != null) { mapStyle = st; mapErr = null; return bm }
-                    mapErr = "MapTiler: not a picture"
-                } else {
-                    cn.disconnect()
-                    mapErr = "MapTiler $code"
-                    if (code == 401 || code == 403) { mapErr = "MapTiler key ($code)"; return null }
+                val out = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
+                val cv = android.graphics.Canvas(out)
+                cv.drawColor(android.graphics.Color.rgb(22, 26, 33))
+                val tx0 = Math.floor(x0 / 512.0).toInt()
+                val ty0 = Math.floor(y0 / 512.0).toInt()
+                val tx1 = Math.floor((x0 + side) / 512.0).toInt()
+                val ty1 = Math.floor((y0 + side) / 512.0).toInt()
+                for (ty in ty0..ty1) for (tx in tx0..tx1) {
+                    val b = tile(key, st, zi, tx, ty) ?: continue
+                    cv.drawBitmap(b, (tx * 512.0 - x0).toFloat(), (ty * 512.0 - y0).toFloat(), null)
+                    b.recycle()
                 }
-            } catch (e: Exception) { mapErr = "MapTiler: " + (e.message ?: e.javaClass.simpleName) }
+                mapStyle = st
+                mapErr = null
+                return out
+            } catch (e: Exception) {
+                mapErr = if ((e.message ?: "").startsWith("MapTiler")) e.message else "MapTiler: " + (e.message ?: e.javaClass.simpleName)
+            }
         }
         return null
     }
