@@ -393,7 +393,8 @@ class LinkService : Service() {
     /** The calendar's next 7 days (read only): [{ t0, t1, all, title, where, col }] by start. */
     private fun calendar(): JSONObject {
         if (checkSelfPermission(Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) return JSONObject().put("error", "no calendar permission")
-        val now = System.currentTimeMillis(), until = now + 7L * 24 * 3600 * 1000
+        val now = System.currentTimeMillis()
+val until = now + 7L * 24 * 3600 * 1000
         val uri = android.provider.CalendarContract.Instances.CONTENT_URI.buildUpon().also {
             android.content.ContentUris.appendId(it, now - 12L * 3600 * 1000); android.content.ContentUris.appendId(it, until) }.build()
         val I = android.provider.CalendarContract.Instances::class.java
