@@ -56,6 +56,10 @@ class LinkService : Service() {
 
     @Volatile private var running = false
     @Volatile private var remote: SpotifyAppRemote? = null
+    @Volatile private var ctxUri = ""
+    @Volatile private var ctxTitle = ""
+    @Volatile private var ctxSub = ""
+    @Volatile private var ctxType = ""
     @Volatile private var connecting = false
     @Volatile private var lastCar = 0L
     private var server: ServerSocket? = null
@@ -122,7 +126,15 @@ class LinkService : Service() {
         val params = ConnectionParams.Builder(id).setRedirectUri(REDIRECT).showAuthView(false).build()
         main.post {
             SpotifyAppRemote.connect(this, params, object : Connector.ConnectionListener {
-                override fun onConnected(r: SpotifyAppRemote) { remote = r; connecting = false; spotifyError = null }
+                override fun onConnected(r: SpotifyAppRemote) {
+                    remote = r; connecting = false; spotifyError = null
+                    // the list the song plays from (a playlist, an album): for the iDrive's list to open there
+                    try {
+                        r.playerApi.subscribeToPlayerContext().setEventCallback { c ->
+                            ctxUri = c.uri ?: ""; ctxTitle = c.title ?: ""; ctxSub = c.subtitle ?: ""; ctxType = c.type ?: ""
+                        }
+                    } catch (e: Exception) { }
+                }
                 override fun onFailure(t: Throwable) { remote = null; connecting = false; spotifyError = t.javaClass.simpleName + ": " + (t.message ?: "") }
             })
         }
@@ -180,6 +192,7 @@ class LinkService : Service() {
                     "/status" -> json(out, phoneStatus())
                     "/calendar" -> json(out, calendar())
                     "/markets" -> json(out, markets())
+                    "/context" -> json(out, JSONObject().put("uri", ctxUri).put("title", ctxTitle).put("subtitle", ctxSub).put("type", ctxType))
                     "/map" -> json(out, map((q["w"] ?: "").toIntOrNull() ?: 768, (q["h"] ?: "").toIntOrNull() ?: 500, (q["spd"] ?: "").toIntOrNull() ?: 0))
                     "/lyrics" -> json(out, lyrics(q["track"] ?: "", q["artist"] ?: "", q["album"] ?: "", (q["dur"] ?: "").toIntOrNull() ?: 0))
                     "/next" -> json(out, skip(true))
