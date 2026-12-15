@@ -193,6 +193,14 @@ class LinkService : Service() {
                     "/calendar" -> json(out, calendar())
                     "/markets" -> json(out, markets())
                     "/context" -> json(out, JSONObject().put("uri", ctxUri).put("title", ctxTitle).put("subtitle", ctxSub).put("type", ctxType))
+                    "/gps" -> json(out, gpsNow())
+                    "/tile" -> {
+                        // one map tile (MapTiler raster, 512 px PNG, kept in memory): the car lays them out itself
+                        val key = (prefs().getString("maptiler", "") ?: "").trim()
+                        val st = (q["st"] ?: "streets-v2").replace(Regex("[^a-z0-9-]"), "")
+                        val b = if (key.isEmpty()) null else try { tileBytes(key, st, (q["z"] ?: "0").toInt(), (q["x"] ?: "0").toInt(), (q["y"] ?: "0").toInt()) } catch (e: Exception) { null }
+                        if (b == null) reply(out, if (key.isEmpty()) 403 else 502, "text/plain", (if (key.isEmpty()) "no key" else "tile").toByteArray()) else reply(out, 200, "image/png", b)
+                    }
                     "/map" -> json(out, map((q["w"] ?: "").toIntOrNull() ?: 768, (q["h"] ?: "").toIntOrNull() ?: 500, (q["spd"] ?: "").toIntOrNull() ?: 0))
                     "/lyrics" -> json(out, lyrics(q["track"] ?: "", q["artist"] ?: "", q["album"] ?: "", (q["dur"] ?: "").toIntOrNull() ?: 0))
                     "/next" -> json(out, skip(true))
@@ -320,25 +328,35 @@ class LinkService : Service() {
     private fun lyrics(track: String, artist: String, album: String, dur: Int): JSONObject {
         if (track.isBlank()) return JSONObject().put("none", true)
         val key = "$artist|$track|$dur"
-        synchronized(lyrCache) { lyrCache[key]?.let { return it } }
+        synchronized(lyrCache) {
+            lyrCache[key]?.let { c ->
+                // a found song stays; "none" is asked again after 10 minutes (LRCLIB may have had a bad moment)
+                if (!c.optBoolean("none") || System.currentTimeMillis() - c.optLong("at") < 10 * 60000) return c
+            }
+        }
         val enc = { v: String -> java.net.URLEncoder.encode(v, "UTF-8") }
+        val why = StringBuilder()
         return try {
             var hit: JSONObject? = null
+            // 1. the exact match (title, artist, album, length)
             val q = "track_name=" + enc(track) + "&artist_name=" + enc(artist) + (if (album.isNotBlank()) "&album_name=" + enc(album) else "") + (if (dur > 0) "&duration=$dur" else "")
-            lrclib("get?$q")?.let { hit = JSONObject(it) }
-            if (hit == null) {
-                val arr = lrclib("search?track_name=" + enc(track) + "&artist_name=" + enc(artist))?.let { JSONArray(it) }
-                if (arr != null) {
-                    var best: JSONObject? = null; var bestD = 1e9
-                    for (i in 0 until arr.length()) {
-                        val o = arr.getJSONObject(i)
-                        val d = if (dur > 0) Math.abs(o.optDouble("duration", 0.0) - dur) else 0.0
-                        val score = d - (if (o.optString("syncedLyrics", "").isNotEmpty()) 5 else 0)
-                        if (d <= 8 && score < bestD) { best = o; bestD = score }
-                    }
-                    hit = best
+            lrclib("get?$q").let { if (it != null) hit = JSONObject(it) else why.append("get 404") }
+            // 2. a search by title and artist, then 3. one by any words; the nearest length wins, synced lines preferred
+            fun pick(arr: JSONArray?, tag: String): JSONObject? {
+                if (arr == null) { why.append(", $tag -"); return null }
+                var best: JSONObject? = null; var bestS = 1e9
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val d = if (dur > 0) Math.abs(o.optDouble("duration", 0.0) - dur) else 0.0
+                    if (d > 20) continue
+                    val sc = d - (if (o.optString("syncedLyrics", "").let { it.isNotEmpty() && it != "null" }) 6 else 0)
+                    if (sc < bestS) { best = o; bestS = sc }
                 }
+                why.append(", $tag ").append(arr.length()).append(if (best == null) " (none near ${dur}s)" else " ok")
+                return best
             }
+            if (hit == null) hit = pick(lrclib("search?track_name=" + enc(track) + "&artist_name=" + enc(artist))?.let { JSONArray(it) }, "search")
+            if (hit == null) hit = pick(lrclib("search?q=" + enc("$artist $track"))?.let { JSONArray(it) }, "q")
             val h = hit
             val out = JSONObject()
             if (h == null) out.put("none", true)
@@ -359,10 +377,11 @@ class LinkService : Service() {
                 if (pl.isNotEmpty() && pl != "null") out.put("plain", JSONArray(pl.lines()))
                 if (!out.has("synced") && !out.has("plain") && !out.optBoolean("instrumental")) out.put("none", true)
             }
+            out.put("why", why.toString().trimStart(',', ' ')).put("at", System.currentTimeMillis())
             synchronized(lyrCache) { lyrCache[key] = out }
             out
         } catch (e: Exception) {
-            JSONObject().put("error", "lyrics: " + (e.message ?: e.javaClass.simpleName))
+            JSONObject().put("error", "lyrics: " + (e.message ?: e.javaClass.simpleName)).put("why", why.toString())
         }
     }
 
@@ -428,21 +447,55 @@ class LinkService : Service() {
 
     @Volatile private var mkCache: JSONObject? = null
     @Volatile private var mkAt = 0L
+    /** One symbol's day from Yahoo's chart data (15-minute points); throws when it has none. */
+    private fun yahoo(sym: String): JSONObject {
+        val cn = URL("https://query1.finance.yahoo.com/v8/finance/chart/" + java.net.URLEncoder.encode(sym, "UTF-8") + "?range=1d&interval=15m").openConnection() as HttpURLConnection
+        cn.connectTimeout = 8000; cn.readTimeout = 8000
+        cn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) MClusterLink")
+        val body = cn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+        val r = JSONObject(body).getJSONObject("chart").getJSONArray("result").getJSONObject(0)
+        if (r.getJSONObject("meta").optDouble("regularMarketPrice").isNaN()) throw IllegalStateException("no price for $sym")
+        return r
+    }
+
+    /** Brent's front month as ICE trades it: month M ends on the last London business day of M-2 (February's on the
+     *  one before). Yahoo's name for it: BZ + month letter + year + .NYM (NYMEX's copy of the same contract). */
+    private fun brentFront(): String {
+        val tz = java.util.TimeZone.getTimeZone("Europe/London")
+        val now = java.util.Calendar.getInstance(tz)
+        fun lastDay(y: Int, m0: Int, second: Boolean): Int {   // m0: 0..11, the month the contract ends in
+            val c = java.util.Calendar.getInstance(tz); c.clear(); c.set(y, m0, 1); c.set(java.util.Calendar.DAY_OF_MONTH, c.getActualMaximum(java.util.Calendar.DAY_OF_MONTH))
+            var n = if (second) 2 else 1
+            while (true) {
+                val dw = c.get(java.util.Calendar.DAY_OF_WEEK)
+                if (dw != java.util.Calendar.SATURDAY && dw != java.util.Calendar.SUNDAY) { n--; if (n == 0) break }
+                c.add(java.util.Calendar.DAY_OF_MONTH, -1)
+            }
+            return c.get(java.util.Calendar.DAY_OF_MONTH)
+        }
+        var y = now.get(java.util.Calendar.YEAR); var m = now.get(java.util.Calendar.MONTH) + 2   // contract month, 0-based, may pass 11
+        val ey = y; val em = now.get(java.util.Calendar.MONTH)
+        if (now.get(java.util.Calendar.DAY_OF_MONTH) > lastDay(ey, em, m % 12 == 1)) m += 1   // this month's contract ended: the next
+        y += m / 12; m %= 12
+        return "BZ" + "FGHJKMNQUVXZ"[m] + String.format("%02d", y % 100) + ".NYM"
+    }
+
     /** Prices (Yahoo's public chart data, delayed): Brent, gold, EUR/USD, natural gas; the day's points for Brent. */
     private fun markets(): JSONObject {
         mkCache?.let { if (System.currentTimeMillis() - mkAt < 5 * 60000) return it }
         val list = JSONArray()
-        for ((sym, name) in listOf("BZ=F" to "brent", "GC=F" to "gold", "EURUSD=X" to "eurusd", "NG=F" to "gas")) {
+        for ((sym0, name) in listOf("BZ=F" to "brent", "GC=F" to "gold", "EURUSD=X" to "eurusd", "NG=F" to "gas")) {
             try {
-                val cn = URL("https://query1.finance.yahoo.com/v8/finance/chart/" + java.net.URLEncoder.encode(sym, "UTF-8") + "?range=1d&interval=15m").openConnection() as HttpURLConnection
-                cn.connectTimeout = 8000; cn.readTimeout = 8000
-                cn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) MClusterLink")
-                val body = cn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
-                val r = JSONObject(body).getJSONObject("chart").getJSONArray("result").getJSONObject(0)
+                // Brent: the contract the news and Investing quote (ICE's front month), not Yahoo's BZ=F, which moves on
+                // to the next month weeks early (a dollar or two apart when the curve is steep); BZ=F if that one fails
+                val sym = if (name == "brent") brentFront() else sym0
+                val cn = try { yahoo(sym) } catch (e: Exception) { if (sym != sym0) yahoo(sym0) else throw e }
+                val r = cn
                 val m = r.getJSONObject("meta")
                 val o = JSONObject().put("id", name).put("price", m.optDouble("regularMarketPrice")).put("prev", m.optDouble("chartPreviousClose", m.optDouble("previousClose")))
                     .put("cur", m.optString("currency", "")).put("t", m.optLong("regularMarketTime") * 1000)
                 if (name == "brent") {
+                    o.put("sym", r.getJSONObject("meta").optString("symbol", sym))
                     val cl = r.optJSONObject("indicators")?.optJSONArray("quote")?.optJSONObject(0)?.optJSONArray("close")
                     val pts = JSONArray()
                     if (cl != null) for (i in 0 until cl.length()) if (!cl.isNull(i)) pts.put(cl.getDouble(i))
@@ -583,6 +636,45 @@ class LinkService : Service() {
     private val tileCache = object : java.util.LinkedHashMap<String, ByteArray>(64, 0.75f, true) {
         override fun removeEldestEntry(e: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 400
     }
+    /** Where the phone is (its GPS), for the car's map: the place, the heading, the speed, the street (again after ~40 m). */
+    private fun gpsNow(): JSONObject {
+        gpsOn()
+        val loc = gpsFix ?: lastLocation() ?: return JSONObject().put("error", if (hasLocation()) "no location yet" else "no location permission")
+        if (loc.hasBearing() && loc.speed > 1.5f) mapBrg = loc.bearing
+        val moved = FloatArray(1)
+        Location.distanceBetween(geoLat, geoLon, loc.latitude, loc.longitude, moved)
+        if (System.currentTimeMillis() - geoAt > 8000 && (moved[0] > 40f || geoStreet.isEmpty())) {
+            geoAt = System.currentTimeMillis(); geoLat = loc.latitude; geoLon = loc.longitude
+            try {
+                @Suppress("DEPRECATION")
+                val a = Geocoder(this, Locale("el")).getFromLocation(loc.latitude, loc.longitude, 1)
+                if (a != null && a.isNotEmpty()) { geoStreet = a[0].thoroughfare ?: ""; geoArea = a[0].locality ?: a[0].subAdminArea ?: "" }
+            } catch (e: Exception) { }
+        }
+        return JSONObject().put("lat", loc.latitude).put("lon", loc.longitude).put("brg", mapBrg.toDouble())
+            .put("spd", if (loc.hasSpeed()) loc.speed.toDouble() else 0.0).put("acc", if (loc.hasAccuracy()) loc.accuracy.toDouble() else 0.0)
+            .put("age", (System.currentTimeMillis() - loc.time).coerceAtLeast(0L)).put("fix", gpsFix != null)
+            .put("street", geoStreet).put("area", geoArea)
+    }
+
+    /** One tile's PNG bytes, from the memory or MapTiler. */
+    private fun tileBytes(key: String, st: String, z: Int, x: Int, y: Int): ByteArray? {
+        val n = 1 shl z
+        if (z < 0 || z > 20 || y < 0 || y >= n) return null
+        val xx = ((x % n) + n) % n
+        val ck = "$st/$z/$xx/$y"
+        synchronized(tileCache) { tileCache[ck] }?.let { return it }
+        val cn = URL("https://api.maptiler.com/maps/$st/$z/$xx/$y.png?key=" + java.net.URLEncoder.encode(key, "UTF-8")).openConnection() as HttpURLConnection
+        cn.connectTimeout = 8000
+        cn.readTimeout = 12000
+        cn.setRequestProperty("User-Agent", "MClusterLink/1.0 (personal car display)")
+        if (cn.responseCode != 200) { cn.disconnect(); return null }
+        val got = cn.inputStream.use { it.readBytes() }
+        cn.disconnect()
+        synchronized(tileCache) { tileCache[ck] = got }
+        return got
+    }
+
     private fun tile(key: String, st: String, z: Int, x: Int, y: Int): Bitmap? {
         val n = 1 shl z
         if (y < 0 || y >= n) return null
@@ -645,7 +737,8 @@ class LinkService : Service() {
             val u = URL("https://api.open-meteo.com/v1/forecast?latitude=" + "%.3f".format(Locale.US, loc.latitude) +
                 "&longitude=" + "%.3f".format(Locale.US, loc.longitude) +
                 "&current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m" +
-                "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=7")
+                "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+                "&hourly=temperature_2m,weather_code,precipitation_probability,wind_speed_10m,wind_direction_10m&timezone=auto&forecast_days=7")
             val cn = u.openConnection() as HttpURLConnection
             cn.connectTimeout = 8000; cn.readTimeout = 8000
             val body = cn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
@@ -659,7 +752,8 @@ class LinkService : Service() {
                     .put("code", d.getJSONArray("weather_code").optInt(i))
                     .put("max", d.getJSONArray("temperature_2m_max").optDouble(i))
                     .put("min", d.getJSONArray("temperature_2m_min").optDouble(i))
-                    .put("rain", d.getJSONArray("precipitation_probability_max").optInt(i)))
+                    .put("rain", d.getJSONArray("precipitation_probability_max").optInt(i))
+                    .put("parts", parts(j.optJSONObject("hourly"), i)))
             }
             var place = ""
             try {
@@ -675,6 +769,21 @@ class LinkService : Service() {
         } catch (e: Exception) {
             c ?: JSONObject().put("error", "weather: " + (e.message ?: e.javaClass.simpleName))
         }
+    }
+
+    /** Day i's morning, noon, afternoon and night (09, 13, 17, 21 o'clock) from Open-Meteo's hourly figures. */
+    private fun parts(h: JSONObject?, i: Int): JSONArray {
+        val out = JSONArray()
+        if (h == null) return out
+        val t = h.optJSONArray("temperature_2m"); val co = h.optJSONArray("weather_code"); val pr = h.optJSONArray("precipitation_probability")
+        val ws = h.optJSONArray("wind_speed_10m"); val wd = h.optJSONArray("wind_direction_10m")
+        for (hr in intArrayOf(9, 13, 17, 21)) {
+            val k = i * 24 + hr
+            if (t == null || k >= t.length()) break
+            out.put(JSONObject().put("t", t.optDouble(k)).put("code", co?.optInt(k) ?: 0).put("rain", pr?.optInt(k) ?: 0)
+                .put("wind", ws?.optDouble(k) ?: 0.0).put("dir", wd?.optDouble(k) ?: 0.0))
+        }
+        return out
     }
 
     private fun picture(raw: String): ByteArray? {
