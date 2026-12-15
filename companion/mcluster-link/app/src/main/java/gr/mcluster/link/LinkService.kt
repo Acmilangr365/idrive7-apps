@@ -194,6 +194,7 @@ class LinkService : Service() {
                     "/markets" -> json(out, markets())
                     "/context" -> json(out, JSONObject().put("uri", ctxUri).put("title", ctxTitle).put("subtitle", ctxSub).put("type", ctxType))
                     "/gps" -> json(out, gpsNow())
+                    "/news" -> json(out, news())
                     "/tile" -> {
                         // one map tile (MapTiler raster, 512 px PNG, kept in memory): the car lays them out itself
                         val key = (prefs().getString("maptiler", "") ?: "").trim()
@@ -637,6 +638,63 @@ class LinkService : Service() {
         override fun removeEldestEntry(e: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 400
     }
     /** Where the phone is (its GPS), for the car's map: the place, the heading, the speed, the street (again after ~40 m). */
+    /** The news: newsbomb.gr's RSS (all of its news), the newest first, read again at most every 5 minutes.
+     *  Each item: t (ms), title, desc (the feed's own short summary, as plain text). */
+    @Volatile private var newsCache: JSONObject? = null
+    @Volatile private var newsAt = 0L
+    private fun news(): JSONObject {
+        val c0 = newsCache
+        if (c0 != null && System.currentTimeMillis() - newsAt < 5 * 60000L) return c0
+        return try {
+            var u = URL("https://www.newsbomb.gr/oles-oi-eidhseis?format=feed&type=rss")
+            var cn = u.openConnection() as HttpURLConnection
+            for (hop in 0 until 3) {
+                cn.connectTimeout = 8000; cn.readTimeout = 10000; cn.instanceFollowRedirects = false
+                cn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) MClusterLink")
+                val rc = cn.responseCode
+                if (rc in 300..399) { u = URL(u, cn.getHeaderField("Location") ?: break); cn.disconnect(); cn = u.openConnection() as HttpURLConnection; continue }
+                break
+            }
+            if (cn.responseCode != 200) throw IllegalStateException("http " + cn.responseCode)
+            val items = JSONArray()
+            cn.inputStream.use { ins ->
+                val xp = android.util.Xml.newPullParser()
+                xp.setFeature(org.xmlpull.v1.XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+                xp.setInput(ins, null)
+                val df = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss Z", Locale.US)
+                var inItem = false; var tag = ""; var title = ""; var desc = ""; var date = ""
+                var ev = xp.eventType
+                while (ev != org.xmlpull.v1.XmlPullParser.END_DOCUMENT && items.length() < 20) {
+                    when (ev) {
+                        org.xmlpull.v1.XmlPullParser.START_TAG -> { tag = xp.name; if (tag == "item") { inItem = true; title = ""; desc = ""; date = "" } }
+                        org.xmlpull.v1.XmlPullParser.TEXT -> if (inItem) when (tag) {
+                            "title" -> title += xp.text ?: ""
+                            "description" -> desc += xp.text ?: ""
+                            "pubDate" -> date += xp.text ?: ""
+                        }
+                        org.xmlpull.v1.XmlPullParser.END_TAG -> {
+                            if (xp.name == "item" && inItem) {
+                                inItem = false
+                                fun plain(h: String) = android.text.Html.fromHtml(h, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
+                                    .replace('\uFFFC', ' ').replace(Regex("\\s+"), " ").trim()
+                                val t = try { df.parse(date.trim())?.time ?: 0L } catch (x: Exception) { 0L }
+                                var d = plain(desc); if (d.length > 300) d = d.substring(0, 300)
+                                if (title.isNotBlank()) items.put(JSONObject().put("t", t).put("title", plain(title)).put("desc", d))
+                            }
+                            tag = ""
+                        }
+                    }
+                    ev = xp.next()   // (CDATA and entities come merged into TEXT)
+                }
+            }
+            cn.disconnect()
+            val j = JSONObject().put("items", items)
+            newsCache = j; newsAt = System.currentTimeMillis(); j
+        } catch (x: Exception) {
+            c0 ?: JSONObject().put("error", x.message ?: "news").put("items", JSONArray())
+        }
+    }
+
     private fun gpsNow(): JSONObject {
         gpsOn()
         val loc = gpsFix ?: lastLocation() ?: return JSONObject().put("error", if (hasLocation()) "no location yet" else "no location permission")

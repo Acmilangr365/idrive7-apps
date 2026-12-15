@@ -41,8 +41,7 @@ class MainActivity : Activity() {
         val title = TextView(this).apply { text = "M Cluster Link"; textSize = 24f }
         val cid = field("clientId", "Spotify Client ID", false)
         val code = field("code", "4 digits", true)
-        val mapKey = field("maptiler", "MapTiler key (cloud.maptiler.com → API keys)", false)
-        val help = TextView(this).apply { textSize = 14f; setPadding(0, pad, 0, 0); text = "Turn this phone's hotspot on and join the iDrive to it once (it reconnects by itself). The car finds this app on its own. Allow the location: the iDrive shows the weather where you are." }
+        val help = TextView(this).apply { textSize = 14f; setPadding(0, pad, 0, 0); text = "Turn this phone's hotspot on and join the iDrive to it once (it reconnects by itself). The car finds this app on its own." }
         status = TextView(this).apply { textSize = 15f; setPadding(0, pad, 0, 0) }
         val start = Button(this).apply { text = "Start" }
         val stop = Button(this).apply { text = "Stop" }
@@ -50,18 +49,10 @@ class MainActivity : Activity() {
             p.edit()
                 .putString("clientId", cid.text.toString().trim())
                 .putString("code", code.text.toString().trim())
-                .putString("maptiler", mapKey.text.toString().trim())
                 .apply()
-            // the notification, and where the phone is (the weather on the iDrive)
-            val want = mutableListOf<String>()
-            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) want.add(Manifest.permission.POST_NOTIFICATIONS)
-            if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-                want.add(Manifest.permission.ACCESS_COARSE_LOCATION); want.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
             }
-            // the calendar (its page on the iDrive) and the phone's network type (5G / 4G by the signal)
-            if (checkSelfPermission(Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) want.add(Manifest.permission.READ_CALENDAR)
-            if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) want.add(Manifest.permission.READ_PHONE_STATE)
-            if (want.isNotEmpty()) requestPermissions(want.toTypedArray(), 1)
             // Spotify's permission first; the link starts once it is given (or at once when it was given before)
             authorise(cid.text.toString().trim()) { startForegroundService(Intent(this, LinkService::class.java)) }
         }
@@ -70,7 +61,6 @@ class MainActivity : Activity() {
             title,
             label("Spotify Client ID"), cid,
             label("Code shown on the iDrive"), code,
-            label("MapTiler key (the map page)"), mapKey,
             help, start, stop, status,
         ).forEach { col.addView(it) }
         setContentView(ScrollView(this).apply { addView(col) })
