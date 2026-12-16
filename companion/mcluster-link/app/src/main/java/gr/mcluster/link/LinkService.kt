@@ -195,6 +195,7 @@ class LinkService : Service() {
                     "/context" -> json(out, JSONObject().put("uri", ctxUri).put("title", ctxTitle).put("subtitle", ctxSub).put("type", ctxType))
                     "/gps" -> json(out, gpsNow())
                     "/news" -> json(out, news())
+                    "/mail" -> json(out, MailListener.snapshot(this))
                     "/tile" -> {
                         // one map tile (MapTiler raster, 512 px PNG, kept in memory): the car lays them out itself
                         val key = (prefs().getString("maptiler", "") ?: "").trim()
@@ -855,5 +856,67 @@ class LinkService : Service() {
         val o = ByteArrayOutputStream()
         s.compress(Bitmap.CompressFormat.JPEG, 80, o)
         return o.toByteArray()
+    }
+}
+
+
+/**
+ * The mail: the notifications of Outlook (and Gmail, if it is there) on the phone, kept while the app runs.
+ * Each: t (ms), from (the sender), subject, text (the start of the message, as much as the notification has),
+ * unread (true while the notification is still on the phone). Needs "Notification access" for M Cluster Link
+ * (Settings > Notifications > Device & app notifications); without it /mail answers error "access".
+ * Declared in AndroidManifest.xml (inside <application>):
+ *   <service android:name=".MailListener" android:exported="true"
+ *       android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+ *     <intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter>
+ *   </service>
+ */
+class MailListener : android.service.notification.NotificationListenerService() {
+    companion object {
+        private val APPS = setOf("com.microsoft.office.outlook", "com.google.android.gm")
+        private val items = java.util.ArrayList<JSONObject>()     // the newest first, at most 30
+        @Volatile var connected = false
+
+        fun snapshot(ctx: android.content.Context): JSONObject {
+            val ok = (android.provider.Settings.Secure.getString(ctx.contentResolver, "enabled_notification_listeners") ?: "").contains(ctx.packageName)
+            val arr = JSONArray()
+            synchronized(items) { items.take(20).forEach { arr.put(it) } }
+            val j = JSONObject().put("items", arr)
+            if (!ok) j.put("error", "access")
+            return j
+        }
+        private fun put(key: String, t: Long, from: String, subject: String, text: String) {
+            synchronized(items) {
+                val i = items.indexOfFirst { it.optString("key") == key }
+                val o = JSONObject().put("key", key).put("t", t).put("from", from).put("subject", subject).put("text", text).put("unread", true)
+                if (i >= 0) items.removeAt(i)
+                items.add(0, o)
+                while (items.size > 30) items.removeAt(items.size - 1)
+            }
+        }
+        private fun read(key: String) { synchronized(items) { items.filter { it.optString("key") == key }.forEach { it.put("unread", false) } } }
+    }
+
+    override fun onListenerConnected() {
+        connected = true
+        try { activeNotifications?.forEach { onNotificationPosted(it) } } catch (e: Exception) { /* none */ }
+    }
+    override fun onListenerDisconnected() { connected = false }
+
+    override fun onNotificationPosted(sbn: android.service.notification.StatusBarNotification?) {
+        if (sbn == null || sbn.packageName !in APPS) return
+        val n = sbn.notification ?: return
+        if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return       // the "3 new emails" summary: the single ones come too
+        val x = n.extras ?: return
+        val from = x.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: return
+        val subject = x.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
+        var text = x.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim() ?: ""
+        if (text.startsWith(subject)) text = text.substring(subject.length).trim()     // the big text is the subject, then the start of the mail
+        if (text.length > 1200) text = text.substring(0, 1200)
+        put(sbn.key, if (sbn.postTime > 0) sbn.postTime else System.currentTimeMillis(), from, subject, text)
+    }
+
+    override fun onNotificationRemoved(sbn: android.service.notification.StatusBarNotification?) {
+        if (sbn != null && sbn.packageName in APPS) read(sbn.key)
     }
 }
